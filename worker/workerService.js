@@ -2,30 +2,31 @@ const fs = require('fs').promises;
 const fsSync = require('fs');
 const path = require('path');
 const os = require('os');
-const { S3Client, GetObjectCommand, PutObjectCommand } = require('@aws-sdk/client-s3');
+require('dotenv').config({ path: path.join(__dirname, '.env') });
+const { S3Client, GetObjectCommand, PutObjectCommand, HeadBucketCommand } = require('@aws-sdk/client-s3');
 const { SQSClient, ReceiveMessageCommand, DeleteMessageCommand, ChangeMessageVisibilityCommand } = require('@aws-sdk/client-sqs');
 const { transcodeVideo } = require('./transcoder');
 
 // Load environment configuration
-const REGION = process.env.AWS_REGION || 'us-east-1';
-const SQS_QUEUE_URL = process.env.AWS_SQS_QUEUE_URL || 'https://sqs.us-east-1.amazonaws.com/291827353919/CloudStreamJobQueue';
-const RAW_BUCKET = process.env.AWS_RAW_S3_BUCKET || 'video-processing2';
-const PROCESSED_BUCKET = process.env.AWS_PROCESSED_S3_BUCKET || 'video-processing01';
-const API_BASE_URL = process.env.API_BASE_URL || 'http://localhost:4000/api';
+const REGION = (process.env.AWS_REGION && process.env.AWS_REGION.trim()) || 'us-east-1';
+const SQS_QUEUE_URL = (process.env.AWS_SQS_QUEUE_URL && process.env.AWS_SQS_QUEUE_URL.trim()) || 'https://sqs.us-east-1.amazonaws.com/291827353919/CloudStreamJobQueue';
+const RAW_BUCKET = (process.env.AWS_RAW_S3_BUCKET && process.env.AWS_RAW_S3_BUCKET.trim()) || 'video-processing2';
+const PROCESSED_BUCKET = (process.env.AWS_PROCESSED_S3_BUCKET && process.env.AWS_PROCESSED_S3_BUCKET.trim()) || 'video-processing01';
+const API_BASE_URL = (process.env.API_BASE_URL && process.env.API_BASE_URL.trim()) || 'http://localhost:4000/api';
 
 const awsClientConfig = { region: REGION };
 if (process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY) {
   const creds = {
-    accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-    secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY
+    accessKeyId: process.env.AWS_ACCESS_KEY_ID.trim(),
+    secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY.trim()
   };
   if (process.env.AWS_SESSION_TOKEN) {
-    creds.sessionToken = process.env.AWS_SESSION_TOKEN;
+    creds.sessionToken = process.env.AWS_SESSION_TOKEN.trim();
   }
   awsClientConfig.credentials = creds;
 }
 
-const s3Client = new S3Client(awsClientConfig);
+const s3Client = new S3Client({ ...awsClientConfig, followRegionRedirects: true });
 const sqsClient = new SQSClient(awsClientConfig);
 
 class WorkerService {
@@ -36,7 +37,19 @@ class WorkerService {
   async start() {
     this.isRunning = true;
     console.log(`[Worker] Started background processing engine.`);
+    console.log(`[Worker] Region: ${REGION} | RawBucket: ${RAW_BUCKET} | ProcessedBucket: ${PROCESSED_BUCKET}`);
     console.log(`[Worker] Polling SQS Queue: ${SQS_QUEUE_URL}`);
+    console.log(`[Worker] Backend Callback API: ${API_BASE_URL}`);
+
+    // Startup bucket verification for early diagnostics on EC2/Docker
+    for (const bucket of [RAW_BUCKET, PROCESSED_BUCKET]) {
+      try {
+        await s3Client.send(new HeadBucketCommand({ Bucket: bucket }));
+        console.log(`[Worker] S3 Bucket verified: s3://${bucket}`);
+      } catch (err) {
+        console.warn(`[Worker Startup Warning] Cannot access S3 bucket "${bucket}": ${err.name || ''} ${err.message}`);
+      }
+    }
 
     while (this.isRunning) {
       try {
@@ -130,25 +143,31 @@ class WorkerService {
       console.log(`[Worker] Running FFmpeg transcoding for video ${videoId}...`);
       const transcodeResult = await transcodeVideo(localRawFile, workDir);
 
-      // 5. Save converted video artifacts directly into project structure (public/processed/<videoId>)
+      // 5. Upload converted artifacts to S3 processed bucket and best-effort copy to local public/processed/
       const projectOutputDir = path.join(__dirname, '../public/processed', videoId);
-      await fs.mkdir(projectOutputDir, { recursive: true });
+      let canSaveLocal = true;
+      try {
+        await fs.mkdir(projectOutputDir, { recursive: true });
+      } catch (dirErr) {
+        canSaveLocal = false;
+        console.warn(`[Worker Local Copy Notice]: Cannot write to ${projectOutputDir} (${dirErr.message}). Continuing with S3 upload.`);
+      }
 
-      console.log(`[Worker] Saving processed artifacts to project structure (${projectOutputDir}) and S3 bucket ${PROCESSED_BUCKET}...`);
+      console.log(`[Worker] Uploading processed artifacts to S3 bucket s3://${PROCESSED_BUCKET}...`);
       const s3Prefix = `processed/${videoId}`;
       const renditionsS3Data = {};
 
       for (const [key, item] of Object.entries(transcodeResult.renditions)) {
         const destKey = `${s3Prefix}/${item.s3Suffix}`;
-        const localDestPath = path.join(projectOutputDir, item.s3Suffix);
-        await fs.copyFile(item.filePath, localDestPath);
-        console.log(`[Worker] Saved converted video to project structure: public/processed/${videoId}/${item.s3Suffix}`);
 
-        try {
-          await this.uploadFileToS3(PROCESSED_BUCKET, destKey, item.filePath, 'video/mp4');
-        } catch (s3Err) {
-          console.warn(`[Worker S3 Upload Notice]: ${s3Err.message}`);
+        if (canSaveLocal) {
+          const localDestPath = path.join(projectOutputDir, item.s3Suffix);
+          await fs.copyFile(item.filePath, localDestPath).catch(err => {
+            console.warn(`[Worker Local Copy Notice]: ${err.message}`);
+          });
         }
+
+        await this.uploadFileToS3(PROCESSED_BUCKET, destKey, item.filePath, 'video/mp4');
 
         renditionsS3Data[key] = {
           s3Key: destKey,
@@ -158,17 +177,16 @@ class WorkerService {
         };
       }
 
-      // Save and Upload thumbnail
+      // Upload thumbnail to S3 (and best-effort local copy)
       const thumbnailDestKey = `${s3Prefix}/${transcodeResult.thumbnail.s3Suffix}`;
-      const localThumbnailPath = path.join(projectOutputDir, transcodeResult.thumbnail.s3Suffix);
-      await fs.copyFile(transcodeResult.thumbnail.filePath, localThumbnailPath);
-      console.log(`[Worker] Saved thumbnail to project structure: public/processed/${videoId}/${transcodeResult.thumbnail.s3Suffix}`);
-
-      try {
-        await this.uploadFileToS3(PROCESSED_BUCKET, thumbnailDestKey, transcodeResult.thumbnail.filePath, 'image/jpeg');
-      } catch (s3Err) {
-        console.warn(`[Worker S3 Upload Notice]: ${s3Err.message}`);
+      if (canSaveLocal) {
+        const localThumbnailPath = path.join(projectOutputDir, transcodeResult.thumbnail.s3Suffix);
+        await fs.copyFile(transcodeResult.thumbnail.filePath, localThumbnailPath).catch(err => {
+          console.warn(`[Worker Local Copy Notice]: ${err.message}`);
+        });
       }
+
+      await this.uploadFileToS3(PROCESSED_BUCKET, thumbnailDestKey, transcodeResult.thumbnail.filePath, 'image/jpeg');
 
       // 6. Update database record state to COMPLETED
       await this.updateVideoState(videoId, 'COMPLETED', {
@@ -218,14 +236,23 @@ class WorkerService {
   }
 
   async uploadFileToS3(bucket, key, localFilePath, contentType) {
-    const fileBuffer = await fs.readFile(localFilePath);
-    const command = new PutObjectCommand({
-      Bucket: bucket,
-      Key: key,
-      Body: fileBuffer,
-      ContentType: contentType
-    });
-    await s3Client.send(command);
+    const stat = await fs.stat(localFilePath);
+    const fileStream = fsSync.createReadStream(localFilePath);
+    try {
+      const command = new PutObjectCommand({
+        Bucket: bucket,
+        Key: key,
+        Body: fileStream,
+        ContentLength: stat.size,
+        ContentType: contentType
+      });
+      await s3Client.send(command);
+      console.log(`[Worker S3 Upload] Uploaded s3://${bucket}/${key} (${stat.size} bytes)`);
+    } catch (err) {
+      fileStream.destroy();
+      console.error(`[Worker S3 Upload Error] s3://${bucket}/${key}:`, err.name, err.message);
+      throw err;
+    }
   }
 
   async deleteSqsMessage(receiptHandle) {
@@ -243,19 +270,37 @@ class WorkerService {
     console.log(`[Worker State Update] Video ${videoId} -> ${status}`);
     try {
       const httpModule = API_BASE_URL.startsWith('https') ? require('https') : require('http');
-      const url = new URL(`${API_BASE_URL}/videos/${videoId}/status-internal`);
+      const url = new URL(`${API_BASE_URL.replace(/\/$/, '')}/videos/${videoId}/status-internal`);
       const body = JSON.stringify({ status, ...extraData });
 
-      const req = httpModule.request(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(body)
-        }
+      await new Promise((resolve) => {
+        const req = httpModule.request(url, {
+          method: 'POST',
+          timeout: 10000,
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(body)
+          }
+        }, (res) => {
+          let respBody = '';
+          res.on('data', chunk => { respBody += chunk; });
+          res.on('end', () => {
+            if (res.statusCode < 200 || res.statusCode >= 300) {
+              console.warn(`[Worker State Callback Warning]: HTTP ${res.statusCode} from ${url.href}: ${respBody}`);
+            }
+            resolve();
+          });
+        });
+        req.on('timeout', () => {
+          req.destroy(new Error('Request timed out'));
+        });
+        req.on('error', (e) => {
+          console.warn(`[Worker State Callback Warning] (${url.href}): ${e.message}`);
+          resolve();
+        });
+        req.write(body);
+        req.end();
       });
-      req.on('error', (e) => console.warn(`[Worker State Callback Warning]: ${e.message}`));
-      req.write(body);
-      req.end();
     } catch (e) {
       console.warn(`[Worker State Callback Error]: ${e.message}`);
     }

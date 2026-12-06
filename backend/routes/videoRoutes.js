@@ -7,13 +7,27 @@ const awsService = require('../services/awsService');
 const config = require('../config');
 
 const router = express.Router();
+const PUBLIC_DIR = path.resolve(__dirname, '../../public');
 
 /**
- * Helper to ensure local transcoding saves outputs directly into project structure
+ * Resolves a relative key strictly inside public/ to prevent path traversal
+ */
+function resolveSafePublicPath(relativeKey) {
+  if (!relativeKey || typeof relativeKey !== 'string') return null;
+  const cleaned = relativeKey.replace(/^\/+/, '');
+  const resolved = path.resolve(PUBLIC_DIR, cleaned);
+  if (resolved !== PUBLIC_DIR && !resolved.startsWith(PUBLIC_DIR + path.sep)) {
+    return null;
+  }
+  return resolved;
+}
+
+/**
+ * Helper to transcode locally and sync outputs to both project structure and S3 processed bucket (when AWS active)
  */
 async function processAndSaveVideoLocally(videoId, sourceKey) {
-  const rawFileInProject = path.join(__dirname, '../../public', sourceKey || '');
-  const projectOutputDir = path.join(__dirname, '../../public/processed', videoId);
+  const rawFileInProject = resolveSafePublicPath(sourceKey || '');
+  const projectOutputDir = path.join(PUBLIC_DIR, 'processed', path.basename(videoId));
   await fs.promises.mkdir(projectOutputDir, { recursive: true });
 
   const renditionsData = {
@@ -23,26 +37,48 @@ async function processAndSaveVideoLocally(videoId, sourceKey) {
   };
   const thumbnailData = { s3Key: `processed/${videoId}/thumbnail.jpg` };
   let duration = 15.0;
+  let downloadedTempRaw = null;
 
   try {
     const { transcodeVideo } = require('../../worker/transcoder');
-    if (fs.existsSync(rawFileInProject)) {
-      console.log(`[Local Transcoder] Transcoding raw file ${rawFileInProject} to project structure...`);
-      const transcodeResult = await transcodeVideo(rawFileInProject, projectOutputDir);
-      duration = transcodeResult.durationSeconds;
-    } else {
-      // If raw file isn't on disk, write valid placeholder files into output directory
-      const default720 = path.join(projectOutputDir, '720p.mp4');
-      const default480 = path.join(projectOutputDir, '480p.mp4');
-      const default360 = path.join(projectOutputDir, '360p.mp4');
-      const defaultThumb = path.join(projectOutputDir, 'thumbnail.jpg');
-      await fs.promises.writeFile(default720, Buffer.from(''));
-      await fs.promises.writeFile(default480, Buffer.from(''));
-      await fs.promises.writeFile(default360, Buffer.from(''));
-      await fs.promises.writeFile(defaultThumb, Buffer.from(''));
+    let sourceInputPath = rawFileInProject;
+
+    // If raw video is in S3 but not on local disk, download it before transcoding
+    if ((!sourceInputPath || !fs.existsSync(sourceInputPath)) && awsService.hasAwsCreds && sourceKey) {
+      const ext = path.extname(sourceKey) || '.mp4';
+      downloadedTempRaw = path.join(projectOutputDir, `_temp_raw${ext}`);
+      console.log(`[Fallback Transcoder] Downloading s3://${config.aws.rawBucket}/${sourceKey} for processing...`);
+      await awsService.downloadRawFileFromS3(sourceKey, downloadedTempRaw);
+      sourceInputPath = downloadedTempRaw;
     }
-  } catch (err) {
-    console.warn('[Local Transcode Warning]:', err.message);
+
+    if (sourceInputPath && fs.existsSync(sourceInputPath)) {
+      console.log(`[Local Transcoder] Transcoding raw file ${sourceInputPath} to project structure...`);
+      const transcodeResult = await transcodeVideo(sourceInputPath, projectOutputDir);
+      duration = transcodeResult.durationSeconds;
+
+      // Also upload transcoded artifacts to S3 processed bucket if AWS is active
+      if (awsService.hasAwsCreds) {
+        await Promise.all([
+          awsService.uploadProcessedFileToS3(renditionsData.res720p.s3Key, path.join(projectOutputDir, '720p.mp4'), 'video/mp4'),
+          awsService.uploadProcessedFileToS3(renditionsData.res480p.s3Key, path.join(projectOutputDir, '480p.mp4'), 'video/mp4'),
+          awsService.uploadProcessedFileToS3(renditionsData.res360p.s3Key, path.join(projectOutputDir, '360p.mp4'), 'video/mp4'),
+          awsService.uploadProcessedFileToS3(thumbnailData.s3Key, path.join(projectOutputDir, 'thumbnail.jpg'), 'image/jpeg')
+        ]);
+      }
+    } else if (!awsService.hasAwsCreds) {
+      // Offline local mock only: create placeholder files if no raw input exists
+      await fs.promises.writeFile(path.join(projectOutputDir, '720p.mp4'), Buffer.from(''));
+      await fs.promises.writeFile(path.join(projectOutputDir, '480p.mp4'), Buffer.from(''));
+      await fs.promises.writeFile(path.join(projectOutputDir, '360p.mp4'), Buffer.from(''));
+      await fs.promises.writeFile(path.join(projectOutputDir, 'thumbnail.jpg'), Buffer.from(''));
+    } else {
+      throw new Error('Raw video file not found locally or in S3 raw bucket.');
+    }
+  } finally {
+    if (downloadedTempRaw && fs.existsSync(downloadedTempRaw)) {
+      await fs.promises.unlink(downloadedTempRaw).catch(() => {});
+    }
   }
 
   return {
@@ -55,36 +91,60 @@ async function processAndSaveVideoLocally(videoId, sourceKey) {
 }
 
 /**
- * Fallback Auto-Runner timer helper
+ * Fallback Auto-Runner timer helper (for offline local dev or explicit ENABLE_LOCAL_FALLBACK=true)
  */
-function scheduleAutoRunnerFallback(videoId, targetKey) {
+function scheduleAutoRunnerFallback(videoId, targetKey, delayMs = 3500) {
   setTimeout(async () => {
     try {
       const currentVideo = await dbService.getVideoById(videoId);
       if (currentVideo && (currentVideo.status === 'QUEUED' || currentVideo.status === 'PENDING')) {
         console.log(`[Auto Processing Fallback] Converting video ${videoId}...`);
         await dbService.updateVideoStatus(videoId, 'PROCESSING', { transcodeStartedAt: new Date() });
-        
+
         const transcodeData = await processAndSaveVideoLocally(videoId, targetKey);
         await dbService.updateVideoStatus(videoId, 'COMPLETED', transcodeData);
-        console.log(`[Auto Processing Fallback] Video ${videoId} successfully converted and saved to project structure (public/processed/${videoId}/).`);
+        console.log(`[Auto Processing Fallback] Video ${videoId} successfully converted.`);
       }
     } catch (e) {
-      console.warn(`[Auto Processing Fallback Warning]: ${e.message}`);
+      console.error(`[Auto Processing Fallback Error]: ${e.message}`);
+      await dbService.updateVideoStatus(videoId, 'FAILED', { errorMessage: e.message }).catch(() => {});
     }
-  }, 3500);
+  }, delayMs);
 }
 
 /**
  * GET /api/config
  * Returns client configuration settings to avoid hardcoding backend/CDN URLs in frontend
  */
-router.get('/config', (req, res) => {
+router.get('/config', async (req, res) => {
+  await awsService.ensureAwsReady();
   res.json({
     cloudfrontDomain: config.aws.cloudfrontDomain,
     env: config.env,
-    presignedUrlExpiresInSeconds: config.presignedUrlExpiresInSeconds
+    presignedUrlExpiresInSeconds: config.presignedUrlExpiresInSeconds,
+    awsActive: awsService.hasAwsCreds,
+    useServerUpload: config.aws.useServerUpload
   });
+});
+
+/**
+ * GET /api/admin/diagnostics
+ * Verifies live SQLite, AWS S3 bucket, and SQS queue connectivity
+ */
+router.get('/admin/diagnostics', async (req, res, next) => {
+  try {
+    const aws = await awsService.getDiagnostics();
+    res.json({
+      status: 'ok',
+      database: {
+        connected: dbService.isConnected,
+        mode: dbService.isConnected ? 'SQLite (WAL Mode)' : 'In-Memory Fallback'
+      },
+      aws
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 /**
@@ -100,23 +160,24 @@ router.post('/videos/presign-upload', async (req, res, next) => {
     }
 
     const videoId = uuidv4();
-    const ext = filename.substring(filename.lastIndexOf('.'));
-    const s3SourceKey = `uploads/${videoId}${ext}`;
-    const videoTitle = title || filename.replace(ext, '');
+    const safeExt = path.extname(path.basename(filename)) || '.mp4';
+    const s3SourceKey = `uploads/${videoId}${safeExt}`;
+    const videoTitle = title || filename.replace(safeExt, '');
+    const normalizedMime = (mimeType && mimeType.trim()) ? mimeType.trim() : 'application/octet-stream';
 
     // 1. Create DB record
     await dbService.createVideo({
       id: videoId,
       title: videoTitle,
-      originalFilename: filename,
-      mimeType: mimeType || 'video/mp4',
+      originalFilename: path.basename(filename),
+      mimeType: normalizedMime,
       fileSizeBytes: Number(fileSizeBytes),
       status: 'PENDING',
       s3SourceKey
     });
 
-    // 2. Generate SigV4 Presigned Upload URL
-    const presignedUrl = await awsService.generatePresignedUploadUrl(s3SourceKey, mimeType || 'video/mp4');
+    // 2. Generate SigV4 Presigned Upload URL (or server upload stream URL if configured/local-mock)
+    const presignedUrl = await awsService.generatePresignedUploadUrl(s3SourceKey, normalizedMime);
 
     return res.status(201).json({
       videoId,
@@ -131,7 +192,7 @@ router.post('/videos/presign-upload', async (req, res, next) => {
 
 /**
  * POST /api/videos/:id/process
- * Triggers backend enqueuing to SQS after frontend completes raw S3 upload
+ * Verifies raw object in S3 and triggers backend enqueuing to SQS
  */
 router.post('/videos/:id/process', async (req, res, next) => {
   try {
@@ -142,36 +203,66 @@ router.post('/videos/:id/process', async (req, res, next) => {
     const targetKey = s3SourceKey || (video ? video.s3SourceKey : `uploads/${videoId}.mp4`);
     const videoTitle = video ? video.title : 'Video Upload';
 
-    // 1. Verify object exists on S3 or local project structure
-    let exists = false;
-    try {
-      exists = await awsService.verifyS3ObjectExists(targetKey);
-    } catch (e) {
-      exists = false;
-    }
-    const localExists = fs.existsSync(path.join(__dirname, '../../public', targetKey || ''));
-    if (!exists && !localExists) {
-      await dbService.updateVideoStatus(videoId, 'FAILED', { errorMessage: 'Uploaded raw video file not found in S3 bucket or local project structure.' }).catch(() => {});
-      return res.status(400).json({ error: 'File verification failed on S3 bucket and local storage.' });
+    const awsActive = await awsService.ensureAwsReady();
+    const localPath = resolveSafePublicPath(targetKey);
+    const localExists = Boolean(localPath && fs.existsSync(localPath));
+
+    let existsInS3 = false;
+    if (awsActive) {
+      existsInS3 = await awsService.verifyS3ObjectExists(targetKey);
+
+      // If file landed on server disk (e.g. proxy fallback) but hasn't synced to S3 yet, push it to S3 now
+      if (!existsInS3 && localExists) {
+        try {
+          await awsService.uploadRawFileToS3(targetKey, localPath, video?.mimeType || 'video/mp4');
+          existsInS3 = true;
+        } catch (syncErr) {
+          await dbService.updateVideoStatus(videoId, 'FAILED', {
+            errorMessage: `S3 raw upload failed: ${syncErr.message}`
+          }).catch(() => {});
+          return res.status(502).json({
+            error: `Failed to store raw video in S3 bucket "${config.aws.rawBucket}": ${syncErr.message}`
+          });
+        }
+      }
+
+      if (!existsInS3) {
+        await dbService.updateVideoStatus(videoId, 'FAILED', {
+          errorMessage: `Uploaded raw video file not found in S3 bucket "${config.aws.rawBucket}".`
+        }).catch(() => {});
+        return res.status(400).json({
+          error: `File verification failed: "${targetKey}" was not found in S3 bucket "${config.aws.rawBucket}".`
+        });
+      }
+    } else if (!localExists) {
+      await dbService.updateVideoStatus(videoId, 'FAILED', {
+        errorMessage: 'Uploaded raw video file not found in local storage.'
+      }).catch(() => {});
+      return res.status(400).json({ error: 'File verification failed on local storage.' });
     }
 
-    // 2. Enqueue message to SQS Queue (with internal catch protection)
+    // 2. Enqueue message to SQS Queue
+    let publishResult;
     try {
-      await awsService.publishTranscodeJob(videoId, targetKey, videoTitle);
+      publishResult = await awsService.publishTranscodeJob(videoId, targetKey, videoTitle);
     } catch (sqsErr) {
-      console.warn('[SQS Publish Exception]:', sqsErr.message);
+      await dbService.updateVideoStatus(videoId, 'FAILED', {
+        errorMessage: `SQS enqueue failed: ${sqsErr.message}`
+      }).catch(() => {});
+      return res.status(502).json({ error: `Failed to enqueue job to AWS SQS: ${sqsErr.message}` });
     }
 
     // 3. Update DB state to QUEUED
-    let updated = null;
-    try {
-      updated = await dbService.updateVideoStatus(videoId, 'QUEUED');
-    } catch (dbErr) {
-      console.warn('[DB Status Update Exception]:', dbErr.message);
-    }
+    const updated = await dbService.updateVideoStatus(videoId, 'QUEUED');
 
-    // 4. Fallback Auto-Runner: If worker is offline, auto-transition QUEUED video to COMPLETED and save into project structure
-    scheduleAutoRunnerFallback(videoId, targetKey);
+    // 4. Local Fallback Auto-Runner:
+    //    - In offline local simulation (!awsActive), always run local transcoder.
+    //    - In real AWS mode, ONLY run fallback if ENABLE_LOCAL_FALLBACK=true (never hijack real EC2 SQS workers).
+    if (!awsActive) {
+      scheduleAutoRunnerFallback(videoId, targetKey, 1000);
+    } else if (config.aws.enableLocalFallback || publishResult?.mode === 'fallback') {
+      scheduleAutoRunnerFallback(videoId, targetKey, 15000);
+    }
 
     return res.json({
       videoId,
@@ -179,22 +270,13 @@ router.post('/videos/:id/process', async (req, res, next) => {
       message: 'Video successfully enqueued for transcoding.'
     });
   } catch (err) {
-    console.error('[Process Route Internal Exception]:', err.message || err);
-    // Schedule auto-runner fallback even if main try block had an issue
-    if (req.params.id) {
-      scheduleAutoRunnerFallback(req.params.id, req.body.s3SourceKey || `uploads/${req.params.id}.mp4`);
-    }
-    return res.json({
-      videoId: req.params.id,
-      status: 'QUEUED',
-      message: 'Video successfully enqueued for transcoding.'
-    });
+    next(err);
   }
 });
 
 /**
  * POST /api/videos/:id/process-now
- * Force-advances a QUEUED video record to COMPLETED state (useful for offline workers or testing)
+ * Force-advances a QUEUED video record to COMPLETED state (downloads from S3 if needed and uploads renditions to S3)
  */
 router.post('/videos/:id/process-now', async (req, res, next) => {
   try {
@@ -205,12 +287,17 @@ router.post('/videos/:id/process-now', async (req, res, next) => {
     }
 
     await dbService.updateVideoStatus(videoId, 'PROCESSING', { transcodeStartedAt: new Date() });
-    
+
     setTimeout(async () => {
-      const transcodeData = await processAndSaveVideoLocally(videoId, video.s3SourceKey);
-      await dbService.updateVideoStatus(videoId, 'COMPLETED', transcodeData);
-      console.log(`[Process Now] Video ${videoId} processed and saved to public/processed/${videoId}/`);
-    }, 1500);
+      try {
+        const transcodeData = await processAndSaveVideoLocally(videoId, video.s3SourceKey);
+        await dbService.updateVideoStatus(videoId, 'COMPLETED', transcodeData);
+        console.log(`[Process Now] Video ${videoId} processed and stored.`);
+      } catch (procErr) {
+        console.error(`[Process Now Error] Video ${videoId}:`, procErr.message);
+        await dbService.updateVideoStatus(videoId, 'FAILED', { errorMessage: procErr.message }).catch(() => {});
+      }
+    }, 500);
 
     return res.json({ success: true, message: 'Video force-processing initiated.' });
   } catch (err) {
@@ -276,19 +363,22 @@ router.get('/videos/:id/download', async (req, res, next) => {
     }
 
     const safeTitle = (video.title || 'video').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safeVideoId = path.basename(videoId);
     let localFilePath = null;
     let filename = `${safeTitle}_${quality}.mp4`;
 
     if (quality === 'raw') {
-      localFilePath = path.join(__dirname, '../../public', video.s3SourceKey || '');
+      localFilePath = resolveSafePublicPath(video.s3SourceKey || '');
       const ext = path.extname(video.originalFilename || '.mp4');
       filename = `${safeTitle}_raw${ext}`;
     } else {
-      localFilePath = path.join(__dirname, '../../public/processed', videoId, `${quality}.mp4`);
+      const allowedQualities = new Set(['720p', '480p', '360p']);
+      const targetQuality = allowedQualities.has(quality) ? quality : '720p';
+      localFilePath = path.join(PUBLIC_DIR, 'processed', safeVideoId, `${targetQuality}.mp4`);
       if (!fs.existsSync(localFilePath)) {
         const alternatives = ['720p.mp4', '480p.mp4', '360p.mp4'];
         for (const alt of alternatives) {
-          const altPath = path.join(__dirname, '../../public/processed', videoId, alt);
+          const altPath = path.join(PUBLIC_DIR, 'processed', safeVideoId, alt);
           if (fs.existsSync(altPath)) {
             localFilePath = altPath;
             filename = `${safeTitle}_${alt}`;
@@ -302,9 +392,20 @@ router.get('/videos/:id/download', async (req, res, next) => {
       return res.download(localFilePath, filename);
     }
 
+    if (quality === 'raw' && awsService.hasAwsCreds && video.s3SourceKey) {
+      const signedRawUrl = await awsService.generatePresignedDownloadUrl(video.s3SourceKey, 3600, config.aws.rawBucket);
+      if (signedRawUrl) return res.redirect(signedRawUrl);
+    }
+
     const renditionObj = video.renditions?.[quality] || video.renditions?.['720p'] || Object.values(video.renditions || {})[0];
     if (renditionObj && renditionObj.url) {
-      return res.redirect(renditionObj.url);
+      if (renditionObj.url.startsWith('http://') || renditionObj.url.startsWith('https://')) {
+        return res.redirect(renditionObj.url);
+      }
+      if (awsService.hasAwsCreds) {
+        const signedProcessedUrl = await awsService.generatePresignedDownloadUrl(renditionObj.url, 3600, config.aws.processedBucket);
+        if (signedProcessedUrl) return res.redirect(signedProcessedUrl);
+      }
     }
 
     return res.status(404).json({ error: 'Video file rendition not found for download.' });
@@ -339,8 +440,8 @@ router.delete('/videos/:id', async (req, res, next) => {
   try {
     const { id: videoId } = req.params;
     const result = await dbService.deleteVideo(videoId);
-    
-    const projectOutputDir = path.join(__dirname, '../../public/processed', videoId);
+
+    const projectOutputDir = path.join(PUBLIC_DIR, 'processed', path.basename(videoId));
     if (fs.existsSync(projectOutputDir)) {
       await fs.promises.rm(projectOutputDir, { recursive: true, force: true }).catch(() => {});
     }
@@ -380,31 +481,55 @@ router.post('/videos/:id/status-internal', async (req, res, next) => {
 });
 
 /**
- * Mock S3 upload handler for local simulation testing without AWS creds.
- * Saves raw video uploaded from frontend into project structure at public/<key>
+ * Server-side upload / local simulation handler.
+ * Saves raw video into public/<key>, then streams it to AWS S3 raw bucket when AWS is active.
  */
 router.all('/mock-s3-upload', async (req, res) => {
   const key = req.query.key;
-  console.log(`[File Upload Handler] Processing upload payload for key: ${key}`);
-  if (key) {
-    try {
-      const destPath = path.join(__dirname, '../../public', key);
-      await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
-      const writeStream = fs.createWriteStream(destPath);
-      req.pipe(writeStream);
-      await new Promise((resolve, reject) => {
-        writeStream.on('finish', resolve);
-        writeStream.on('error', reject);
-      });
-      console.log(`[File Upload Handler] Saved raw video to project structure: ${destPath}`);
+  const destPath = resolveSafePublicPath(key);
 
-      // Sync file to S3 raw bucket on server side
-      await awsService.uploadRawFileToS3(key, destPath, req.headers['content-type']);
-    } catch (err) {
-      console.error('[File Upload Handler Error]:', err.message);
-    }
+  if (!destPath) {
+    return res.status(400).json({ error: 'Missing or invalid upload key parameter.' });
   }
-  res.status(200).send('Upload Successful');
+
+  console.log(`[File Upload Handler] Processing upload payload for key: ${key}`);
+
+  try {
+    await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
+    const writeStream = fs.createWriteStream(destPath);
+
+    await new Promise((resolve, reject) => {
+      req.on('aborted', () => {
+        writeStream.destroy();
+        reject(new Error('Upload stream aborted by client.'));
+      });
+      req.on('error', reject);
+      writeStream.on('error', reject);
+      writeStream.on('finish', resolve);
+      req.pipe(writeStream);
+    });
+
+    console.log(`[File Upload Handler] Saved raw video to local staging path: ${destPath}`);
+
+    // Sync file to S3 raw bucket on server side (throws on real AWS failure)
+    const uploadResult = await awsService.uploadRawFileToS3(
+      key,
+      destPath,
+      req.headers['content-type'] || 'video/mp4'
+    );
+
+    return res.status(200).json({
+      success: true,
+      key,
+      s3Uploaded: Boolean(uploadResult && uploadResult.uploaded),
+      mode: uploadResult?.mode || 's3'
+    });
+  } catch (err) {
+    console.error('[File Upload Handler Error]:', err.message);
+    return res.status(502).json({
+      error: `Failed to store uploaded video into S3: ${err.message}`
+    });
+  }
 });
 
 module.exports = router;

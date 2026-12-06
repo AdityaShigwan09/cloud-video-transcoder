@@ -4,6 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const config = require('./config');
 const dbService = require('./services/dbService');
+const awsService = require('./services/awsService');
 const videoRoutes = require('./routes/videoRoutes');
 
 const app = express();
@@ -39,17 +40,21 @@ app.use((err, req, res, next) => {
   });
 });
 
-// Initialize database & start server
+// Initialize database, verify AWS mode & start server
 async function startServer() {
   await dbService.connect();
-  
-  app.listen(config.port, '0.0.0.0', () => {
+  await awsService.ensureAwsReady();
+
+  const server = app.listen(config.port, '0.0.0.0', () => {
     console.log(`====================================================`);
     console.log(`  Video Transcoding API Server running on port ${config.port}`);
     console.log(`  Frontend UI available at: http://0.0.0.0:${config.port}`);
     console.log(`  Converted videos directory: ${processedDir}`);
     console.log(`====================================================`);
   });
+
+  // Allow large raw video uploads via server fallback without hitting default 5-min request timeout
+  server.requestTimeout = 0;
 }
 
 startServer();

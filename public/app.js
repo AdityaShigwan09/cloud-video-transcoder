@@ -226,20 +226,26 @@
       adminHealthOutput.textContent = 'Running live AWS infrastructure diagnostics...';
 
       try {
-        const configRes = await fetch(`${API_BASE}/api/config`);
-        const videosRes = await fetch(`${API_BASE}/api/videos`);
-        const configData = await configRes.json();
+        const [diagRes, videosRes] = await Promise.all([
+          fetch(`${API_BASE}/api/admin/diagnostics`),
+          fetch(`${API_BASE}/api/videos`)
+        ]);
+        const diag = await diagRes.json();
         const videosData = await videosRes.json();
+        const aws = diag.aws || {};
 
-        adminHealthOutput.innerHTML = `
-[SYSTEM HEALTH REPORT - OK]
-• API Endpoint: ${API_BASE || 'localhost:4000'} (ONLINE)
-• SQLite Storage: WAL Mode Active
-• AWS SQS Queue: Connected
-• CloudFront CDN Domain: ${configData.cloudfrontDomain}
-• Total DB Records: ${videosData.length} video(s)
-• Diagnostic Status: All services operating normally.
-        `;
+        adminHealthOutput.textContent = [
+          `[SYSTEM HEALTH REPORT - ${aws.awsActive ? 'AWS ACTIVE' : 'LOCAL SIMULATION'}]`,
+          `• API Endpoint: ${API_BASE || window.location.origin} (ONLINE)`,
+          `• Database: ${diag.database?.mode || 'Unknown'}`,
+          `• AWS Credential Source: ${aws.credentialSource || 'none'}`,
+          `• S3 Raw Bucket (${aws.rawBucket?.name}): ${aws.rawBucket?.ok ? `OK (${aws.rawBucket.region})` : `ERROR - ${aws.rawBucket?.error || 'inactive'}`}`,
+          `• S3 Processed Bucket (${aws.processedBucket?.name}): ${aws.processedBucket?.ok ? `OK (${aws.processedBucket.region})` : `ERROR - ${aws.processedBucket?.error || 'inactive'}`}`,
+          `• AWS SQS Queue: ${aws.sqsQueue?.ok ? `OK (${aws.sqsQueue.approximateMessages} queued)` : `ERROR - ${aws.sqsQueue?.error || 'inactive'}`}`,
+          `• Upload Mode: ${aws.useServerUpload ? 'Server Proxy -> S3' : 'Direct Browser Presigned PUT -> S3'}`,
+          `• CloudFront CDN Domain: ${aws.cloudfrontDomain || 'Not configured (using local/S3 URLs)'}`,
+          `• Total DB Records: ${Array.isArray(videosData) ? videosData.length : 0} video(s)`
+        ].join('\n');
       } catch (err) {
         adminHealthOutput.textContent = `[DIAGNOSTIC ERROR]: ${err.message}`;
       }
@@ -301,7 +307,9 @@
   });
 
   function handleFileSelected(file) {
-    if (!file.type.startsWith('video/')) {
+    const isVideoMime = file.type && file.type.startsWith('video/');
+    const isVideoExt = /\.(mp4|mov|avi|mkv|webm|m4v)$/i.test(file.name || '');
+    if (!isVideoMime && !isVideoExt) {
       alert('Please select a valid video file format (e.g. MP4, MOV, AVI, MKV).');
       return;
     }
@@ -316,6 +324,8 @@
   uploadBtn.addEventListener('click', async () => {
     if (!selectedFile) return;
 
+    const contentType = (selectedFile.type && selectedFile.type.trim()) ? selectedFile.type.trim() : 'application/octet-stream';
+
     uploadBtn.disabled = true;
     progressContainer.style.display = 'block';
     updateProgress(0, 'Requesting S3 Presigned Upload URL...');
@@ -328,7 +338,7 @@
         body: JSON.stringify({
           title: titleInput.value.trim() || selectedFile.name,
           filename: selectedFile.name,
-          mimeType: selectedFile.type,
+          mimeType: contentType,
           fileSizeBytes: selectedFile.size
         })
       });
@@ -342,7 +352,7 @@
       console.log(`[Client] Acquired presigned upload URL for Video ID: ${videoId}`);
 
       updateBadgeStatus('UPLOADING');
-      await uploadFileResilient(presignedUrl, selectedFile, s3SourceKey);
+      await uploadFileResilient(presignedUrl, selectedFile, s3SourceKey, contentType);
 
       updateProgress(100, 'Upload complete! Publishing job to AWS SQS Queue...');
       const processRes = await fetch(`${API_BASE}/api/videos/${videoId}/process`, {
@@ -370,19 +380,17 @@
     }
   });
 
-  function uploadFileResilient(url, file, s3SourceKey) {
+  function uploadFileResilient(url, file, s3SourceKey, contentType) {
     return new Promise((resolve, reject) => {
       const isServerEndpoint = url.includes('/api/mock-s3-upload');
       const xhr = new XMLHttpRequest();
       xhr.open(isServerEndpoint ? 'POST' : 'PUT', url, true);
-      if (file.type) {
-        xhr.setRequestHeader('Content-Type', file.type);
-      }
+      xhr.setRequestHeader('Content-Type', contentType || 'application/octet-stream');
 
       xhr.upload.onprogress = (event) => {
         if (event.lengthComputable) {
           const percent = Math.round((event.loaded / event.total) * 100);
-          const label = isServerEndpoint ? 'Uploading raw video via server stream...' : 'Uploading directly to AWS S3...';
+          const label = isServerEndpoint ? 'Uploading raw video via server -> S3...' : 'Uploading directly to AWS S3...';
           updateProgress(percent, `${label} ${percent}% (${formatBytes(event.loaded)} / ${formatBytes(event.total)})`);
         }
       };
@@ -390,22 +398,27 @@
       xhr.onload = () => {
         if (xhr.status === 200 || xhr.status === 204) {
           resolve();
-        } else if (!isServerEndpoint && (xhr.status === 403 || xhr.status === 0 || xhr.status === 400 || xhr.status === 404)) {
-          console.warn(`[Direct S3 Upload Notice]: Presigned upload failed with status ${xhr.status}. Auto-switching to server upload fallback...`);
+        } else if (!isServerEndpoint && (xhr.status === 403 || xhr.status === 0 || xhr.status === 400 || xhr.status === 404 || xhr.status === 301 || xhr.status === 307)) {
+          console.warn(`[Direct S3 Upload Notice]: Presigned S3 PUT failed with HTTP ${xhr.status}. Response: ${xhr.responseText || '(none)'}. Switching to server-side S3 upload fallback...`);
           const fallbackUrl = `${API_BASE}/api/mock-s3-upload?key=${encodeURIComponent(s3SourceKey)}`;
-          uploadFileResilient(fallbackUrl, file, s3SourceKey).then(resolve).catch(reject);
+          uploadFileResilient(fallbackUrl, file, s3SourceKey, contentType).then(resolve).catch(reject);
         } else {
-          reject(new Error(`Video upload failed with HTTP status ${xhr.status}`));
+          let errMessage = `Video upload failed with HTTP status ${xhr.status}`;
+          try {
+            const parsed = JSON.parse(xhr.responseText || '{}');
+            if (parsed.error) errMessage = parsed.error;
+          } catch (_) {}
+          reject(new Error(errMessage));
         }
       };
 
       xhr.onerror = () => {
         if (!isServerEndpoint) {
-          console.warn('[Direct S3 Upload Notice]: CORS / Network error on presigned S3 upload. Auto-switching to server upload fallback...');
+          console.warn('[Direct S3 Upload Notice]: CORS / Network error on presigned S3 upload. Switching to server-side S3 upload fallback...');
           const fallbackUrl = `${API_BASE}/api/mock-s3-upload?key=${encodeURIComponent(s3SourceKey)}`;
-          uploadFileResilient(fallbackUrl, file, s3SourceKey).then(resolve).catch(reject);
+          uploadFileResilient(fallbackUrl, file, s3SourceKey, contentType).then(resolve).catch(reject);
         } else {
-          reject(new Error('Network error during video upload.'));
+          reject(new Error('Network error during server-assisted video upload.'));
         }
       };
 
@@ -629,7 +642,7 @@
       if (totalVideosEl) totalVideosEl.textContent = stats.totalVideos || 0;
       if (storageEl) storageEl.textContent = formatBytes(stats.totalStorageBytes || 0);
       if (durationEl) durationEl.textContent = formatDuration(stats.totalDurationSeconds || 0);
-      if (successRateEl) successRateEl.textContent = `${stats.successRatePercent || 100}%`;
+      if (successRateEl) successRateEl.textContent = `${stats.successRatePercent ?? 100}%`;
       if (avgDurationEl) avgDurationEl.textContent = `${stats.avgDurationSeconds || 0}s`;
 
       // 2. Render Status distribution progress bar
